@@ -25,14 +25,44 @@ Key components:
 import ast
 from collections.abc import Iterable, Mapping
 import argparse
+import enum
 
 import numpy as np
 
 from .. import ingredients
-from . import Visitor, Block, Expression, Any
+from . import Visitor, Block, Expression, Any, Operator
 
 # Mapping from Python built-in types to their Fortran equivalents.
 FORTRAN_TYPES = {float: "real(rk)", int: "integer", bool: "logical"}
+
+DOMAIN2MACROS = {
+    ingredients.Domain.INTERIOR: {
+        Operator.GET: "_GET_",
+        Operator.SET_DIAGNOSTIC: "_SET_DIAGNOSTIC_",
+        Operator.ADD_SOURCE: "_ADD_SOURCE_",
+        Operator.ADD_BOTTOM_FLUX: "_ADD_BOTTOM_FLUX_",
+        Operator.ADD_SURFACE_FLUX: "_ADD_SURFACE_FLUX_",
+    },
+    ingredients.Domain.BOTTOM: {
+        Operator.GET: "_GET_BOTTOM_",
+        Operator.ADD_SOURCE: "_ADD_BOTTOM_SOURCE_",
+    },
+    ingredients.Domain.SURFACE: {
+        Operator.GET: "_GET_SURFACE_",
+        Operator.ADD_SOURCE: "_ADD_SURFACE_SOURCE_",
+    },
+}
+
+METHODMAP = {
+    "process_interior": "do",
+    "process_bottom": "do_bottom",
+    "process_surface": "do_surface",
+}
+
+
+class Dialect(enum.Enum):
+    CPU = enum.auto()
+    GPU_OPENMP = enum.auto()
 
 
 class Translator(Visitor):
@@ -51,19 +81,13 @@ class Translator(Visitor):
     * Scalar helper functions are emitted as elemental functions.
     """
 
-    METHODMAP = {
-        "process_interior": "do",
-        "process_bottom": "do_bottom",
-        "process_surface": "do_surface",
-    }
-
-    # Mapping from Python AST binary-operator nodes to Fortran operator strings.
+    # Mapping from Python AST binary-operator nodes to Fortran operators.
     BINOPS = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.Pow: "**"}
 
-    # Mapping from Python AST unary-operator nodes to Fortran operator strings.
+    # Mapping from Python AST unary-operator nodes to Fortran operators.
     UNARYOPS = {ast.UAdd: "+", ast.USub: "-"}
 
-    # Mapping from Python AST comparison-operator nodes to Fortran operator strings.
+    # Mapping from Python AST comparison-operator nodes to Fortran operators.
     CMPOPS = {
         ast.Eq: "==",
         ast.NotEq: "/=",
@@ -81,6 +105,10 @@ class Translator(Visitor):
         np.log: "log",
         np.sqrt: "sqrt",
     }
+
+    def __init__(self, module, dialect: Dialect = Dialect.CPU):
+        super().__init__(module)
+        self.dialect = dialect
 
     def translate_module(
         self,
@@ -128,7 +156,7 @@ class Translator(Visitor):
         return module_block
 
     def translate_class(
-        self, name: str, cls: ingredients.Model, funcs: Mapping[str, Block]
+        self, name: str, cls: type[ingredients.Model], funcs: Mapping[str, Block]
     ) -> tuple[Block, Block]:
         """Emit the Fortran derived-type declaration and its procedure bodies.
 
@@ -144,9 +172,39 @@ class Translator(Visitor):
             tuple: ``(declaration_block, body_block)`` to be inserted into the
                 module.
         """
+        funcs = dict(funcs)
+        if self.dialect == Dialect.GPU_OPENMP:
+            funcs.update(
+                transfer_to_device=Block(
+                    [
+                        "subroutine transfer_to_device(self)",
+                        Block(
+                            [
+                                f"class (type_{name}), intent(in) :: self",
+                                "!$omp target update to(self)",
+                            ]
+                        ),
+                        "end subroutine transfer_to_device",
+                    ]
+                ),
+                finalize=Block(
+                    [
+                        "subroutine finalize(self)",
+                        Block(
+                            [
+                                f"class (type_{name}), intent(inout) :: self",
+                                "!$omp target exit data map(delete: self)",
+                                "call self%type_base_model%finalize()",
+                            ]
+                        ),
+                        "end subroutine finalize",
+                    ]
+                ),
+            )
+
         type_contains = Block(["procedure :: initialize"])
         type_contains.extend(
-            f"procedure :: {self.METHODMAP.get(fname, fname)}" for fname in funcs
+            f"procedure :: {METHODMAP.get(fname, fname)}" for fname in funcs
         )
 
         func_block = Block()
@@ -171,22 +229,30 @@ class Translator(Visitor):
                 raise ValueError(f"Duplicate type member: {name}")
             type_members[key] = f"{ftype} :: {name}"
 
+        INFIXES = {
+            ingredients.Domain.INTERIOR: "",
+            ingredients.Domain.BOTTOM: "_bottom",
+            ingredients.Domain.SURFACE: "_surface",
+        }
         for vname, var in cls.state_variables.items():
-            add_member(f"type({var.id_type})", f"id_{vname}")
+            type_name = f"type{INFIXES[var.domain]}_state_variable_id"
+            add_member(f"type({type_name})", f"id_{vname}")
             initialize_body.append(
                 f"call self%register_state_variable("
                 f"self%id_{vname}, '{vname}', '{var.units}', '{var.long_name}'"
                 ")"
             )
         for vname, var in cls.diagnostic_variables.items():
-            add_member(f"type({var.id_type})", f"id_{vname}")
+            type_name = f"type{INFIXES[var.domain]}_diagnostic_variable_id"
+            add_member(f"type({type_name})", f"id_{vname}")
             initialize_body.append(
                 f"call self%register_diagnostic_variable("
                 f"self%id_{vname}, '{vname}', '{var.units}', '{var.long_name}'"
                 ")"
             )
         for vname, var in cls.dependencies.items():
-            add_member(f"type({var.id_type})", f"id_{vname}")
+            type_name = f"type{INFIXES[var.domain]}_dependency_id"
+            add_member(f"type({type_name})", f"id_{vname}")
             if isinstance(var, ingredients.StandardDependency):
                 strargs = f"standard_variables%{var.long_name}"
             else:
@@ -203,6 +269,9 @@ class Translator(Visitor):
                 f", default={default}"
                 ")"
             )
+        if self.dialect == Dialect.GPU_OPENMP:
+            initialize_body.append("!$omp target enter data map(to: self)")
+            
         declaration = Block(
             [
                 f"type, extends(type_base_model), public :: type_{name}",
@@ -241,6 +310,8 @@ class Translator(Visitor):
         arg_block.extend(f"{FORTRAN_TYPES[t]} :: {n}" for n, t in locals.items())
         strreturn_type = FORTRAN_TYPES[return_type]
         strargs = ", ".join(args)
+        if self.dialect == Dialect.GPU_OPENMP:
+            arg_block.insert(0, "!$omp declare target")  # device_type(nohost)
         return Block(
             [
                 f"elemental {strreturn_type} function {name}({strargs})",
@@ -253,9 +324,10 @@ class Translator(Visitor):
     def translate_method(
         self,
         name: str,
+        domain: ingredients.Domain,
         body_block: Block,
         cls: type[ingredients.Model],
-        inputs: Iterable[ingredients.Base],
+        inputs: Iterable[ingredients.BaseStateVariable | ingredients.BaseDependency],
         locals: Mapping[str, type],
     ) -> Block:
         """Emit a FABM ``subroutine`` for a class method.
@@ -276,34 +348,46 @@ class Translator(Visitor):
                 by emitting an appropriate ``GET`` macro call.
             locals: Local variable names and types declared inside the method.
         """
-        fname = self.METHODMAP.get(name, name)
-        DOMAINS = {"process_bottom": "bottom", "process_surface": "surface"}
-        domain = DOMAINS.get(name, "interior")
+        fname = METHODMAP.get(name, name)
         args, loop = {
-            "interior": ("_ARGUMENTS_DO_", "_LOOP_"),
-            "bottom": ("_ARGUMENTS_DO_BOTTOM_", "_BOTTOM_LOOP_"),
-            "surface": ("_ARGUMENTS_DO_SURFACE_", "_SURFACE_LOOP_"),
+            ingredients.Domain.INTERIOR: ("_ARGUMENTS_DO_", "_LOOP_"),
+            ingredients.Domain.BOTTOM: ("_ARGUMENTS_DO_BOTTOM_", "_BOTTOM_LOOP_"),
+            ingredients.Domain.SURFACE: ("_ARGUMENTS_DO_SURFACE_", "_SURFACE_LOOP_"),
         }[domain]
-        arg_block = Block()
-        arg_block.append(f"class (type_{cls.__name__}), intent(in) :: self")
-        arg_block.append(f"_DECLARE{args}")
-        arg_block.extend(f"real(rk) :: {v.name}" for v in inputs)
-        arg_block.extend(f"{FORTRAN_TYPES[t]} :: {n}" for n, t in locals.items())
+        decl_block = Block()
+        decl_block.append(f"class (type_{cls.__name__}), intent(in) :: self")
+        decl_block.append(f"_DECLARE{args}")
+        decl_block.extend(f"real(rk) :: {v.name}" for v in inputs)
+        decl_block.extend(f"{FORTRAN_TYPES[t]} :: {n}" for n, t in locals.items())
+        localnames = {"l__", "m__"}
+        localnames.update(locals)
+        localnames.update(v.name for v in inputs)
         get_block = Block()
         for v in inputs:
-            get_block.append(f"{v.get_macro}(self%id_{v.name}, {v.name})")
+            macro = DOMAIN2MACROS[v.domain][Operator.GET]
+            get_block.append(f"{macro}(self%id_{v.name}, {v.name})")
+        exe_block = Block(
+            [
+                f"{loop}BEGIN_",
+                get_block,
+                body_block,
+                f"{loop}END_",
+            ]
+        )
+        if self.dialect == Dialect.GPU_OPENMP:
+            # NB on NVIDIA GPUs, an OpenMP team will execute on a single Streaming Multiprocessor (SM)
+            # which has multiple CUDA cores. Thus, full use of the GPU requires multiple teams (teams distribute)
+            # as well as parallelism within each team ("parallel do")
+            exe_block.insert(
+                0,
+                f"!$omp target teams distribute parallel do simd private({','.join(localnames)}) map(alloc: self, cache) defaultmap(none)",  # NB map(alloc ...) because nvfortran 26.1 does not support "present"
+            )
+            # f"!$omp target teams loop private({','.join(localnames)}) map(alloc: self, cache) defaultmap(none)",   # leave teams/threads to host, but really inefficient...
         return Block(
             [
                 f"subroutine {fname}(self, {args})",
-                arg_block,
-                Block(
-                    [
-                        f"{loop}BEGIN_",
-                        get_block,
-                        body_block,
-                        f"{loop}END_",
-                    ]
-                ),
+                decl_block,
+                exe_block,
                 f"end subroutine {fname}",
             ]
         )
@@ -322,14 +406,11 @@ class Translator(Visitor):
         else:
             return Expression(repr(value), type(value))
 
-    def translate_diagnostic_assignment(
-        self, var: ingredients.BaseDiagnosticVariable, value: str
-    ) -> Block:
-        """Return the Fortran ``SET_DIAGNOSTIC`` macro call for *var*."""
-        return Block([f"{var.set_macro}(self%id_{var.name}, {value})"])
-
-    def translate_source_increment(
-        self, var: ingredients.StateVariable, value, type: str = "source"
+    def translate_assignment(
+        self,
+        var: ingredients.BaseStateVariable | ingredients.BaseDiagnosticVariable,
+        value,
+        op: Operator,
     ) -> Block:
         """Return the Fortran ``ADD_SOURCE``-family macro call for *var*.
 
@@ -339,7 +420,8 @@ class Translator(Visitor):
             type: One of ``'source'``, ``'bottom_flux'``, or
                 ``'surface_flux'``; selects the appropriate FABM macro.
         """
-        return Block([f"{var.add_source_macros[type]}(self%id_{var.name}, {value})"])
+        macro = DOMAIN2MACROS[var.domain][op]
+        return Block([f"{macro}(self%id_{var.name}, {value})"])
 
     def make_expression(self, value: Any, tp: type) -> Expression:
         assert tp in FORTRAN_TYPES, f"Unsupported type {tp}"
@@ -390,7 +472,7 @@ contains
 
 end module
 """)
-    with open(f"CMakeLists.txt", "w") as f:
+    with open("CMakeLists.txt", "w") as f:
         f.write(f"""
 add_library(fabm_models_{institute_name} OBJECT
             {institute_name}_model_library.F90
@@ -415,8 +497,14 @@ if __name__ == "__main__":
         help="Create institute files (library, CMakeLists.txt)",
         default=None,
     )
+    parser.add_argument(
+        "--dialect",
+        help="Select the Fortran dialect (default: CPU)",
+        choices=[d.name for d in Dialect],
+        default=Dialect.CPU.name,
+    )
     args = parser.parse_args()
-    block = Translator.translate(args.file, args.out)
+    block = Translator.translate(args.file, args.out, dialect=Dialect[args.dialect])
 
     if args.institute:
         block.file = args.out

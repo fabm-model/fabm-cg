@@ -1,5 +1,5 @@
 import ast
-from typing import Any, TextIO, Union, Type
+from typing import Any, TextIO
 from types import ModuleType
 import os
 import importlib.util
@@ -7,10 +7,25 @@ import collections
 from collections.abc import Iterable, Callable, Mapping
 import sys
 from pathlib import Path
+import enum
 
 import numpy as np
 
 from .. import ingredients
+
+
+class Operator(enum.Enum):
+    GET = enum.auto()
+    ADD_SOURCE = enum.auto()
+    ADD_BOTTOM_FLUX = enum.auto()
+    ADD_SURFACE_FLUX = enum.auto()
+    SET_DIAGNOSTIC = enum.auto()
+
+
+ROUTINE2DOMAIN = {
+    "process_bottom": ingredients.Domain.BOTTOM,
+    "process_surface": ingredients.Domain.SURFACE,
+}
 
 
 class Expression:
@@ -22,17 +37,14 @@ class Expression:
         return self.value
 
 
-class Function:
+class Function(Expression):
     def __init__(self, value: str, tp: Callable[..., type]):
         assert callable(tp), f"Expected a callable type for function {value}"
         self.value = value
         self.type = tp
 
-    def __str__(self) -> str:
-        return self.value
 
-
-class Block(collections.UserList["Block | Expression"]):
+class Block(collections.UserList["Block | Expression | str"]):
     """A nestable list of Fortran source lines.
 
     Each element of the list is either a plain ``str`` (a single Fortran
@@ -88,7 +100,7 @@ def get_type_from_args(*args: Expression) -> type:
     return args[0].type
 
 
-def infer_type_from_annotation(node: ast.AST, default: type) -> type:
+def infer_type_from_annotation(node: ast.AST | None, default: type) -> type:
     if isinstance(node, ast.Name):
         return eval(node.id)
     return default
@@ -131,9 +143,9 @@ class Visitor(ast.NodeVisitor):
             calls.
     """
 
-    UNARYOPS: Mapping[Type[ast.unaryop], str]
-    BINOPS: Mapping[Type[ast.operator], str]
-    CMPOPS: Mapping[Type[ast.cmpop], str]
+    UNARYOPS: Mapping[type[ast.unaryop], str]
+    BINOPS: Mapping[type[ast.operator], str]
+    CMPOPS: Mapping[type[ast.cmpop], str]
     NUMPY_UFUNCS: Mapping[np.ufunc, str]
 
     def __init__(self, module: ModuleType):
@@ -154,17 +166,12 @@ class Visitor(ast.NodeVisitor):
         self.self_name: str | None = None
         self.readable: dict[
             str,
-            Union[
-                ingredients.BaseStateVariable,
-                ingredients.BaseDependency,
-                ingredients.Parameter,
-            ],
+            ingredients.BaseStateVariable
+            | ingredients.BaseDependency
+            | ingredients.Parameter,
         ] = {}
         self.read: dict[
-            Union[
-                ingredients.BaseStateVariable,
-                ingredients.BaseDependency,
-            ],
+            ingredients.BaseStateVariable | ingredients.BaseDependency,
             bool,
         ] = {}
 
@@ -257,8 +264,9 @@ class Visitor(ast.NodeVisitor):
 
         if self.cls:
             # class method
+            domain = ROUTINE2DOMAIN.get(node.name, ingredients.Domain.INTERIOR)
             translation = self.translate_method(
-                node.name, body_block, self.cls, self.read, self.locals
+                node.name, domain, body_block, self.cls, self.read, self.locals
             )
         else:
             # regular [unbound] function
@@ -286,6 +294,7 @@ class Visitor(ast.NodeVisitor):
     def visit_Return(self, node: ast.Return) -> Block:
         """Translate a ``return`` statement to a Fortran result assignment plus ``return``."""
         assert self.return_name
+        assert node.value is not None
         return Block([f"{self.return_name} = {self.visit(node.value)}", "return"])
 
     def visit_Assign(self, node: ast.Assign) -> Block:
@@ -296,8 +305,7 @@ class Visitor(ast.NodeVisitor):
         * Assignment to a plain name — treated as a local variable; the name
           and its inferred type are recorded in *locals*.
         * Assignment to a ``self.<attr>`` attribute — the attribute must be a
-          diagnostic variable; delegates to
-          :meth:`translate_diagnostic_assignment`.
+          diagnostic variable.
         """
         assert len(node.targets) == 1, "assign to multipe targets not supported"
         target = node.targets[0]
@@ -306,7 +314,8 @@ class Visitor(ast.NodeVisitor):
             translated_value = self.visit(node.value)
             self.locals[target.id] = translated_value.type
             return Block([f"{target.id} = {translated_value}"])
-        elif isinstance(target, ast.Attribute):
+        else:
+            assert isinstance(target, ast.Attribute)
             # assign to attribute - typically a diagnostic variable
             assert self.cls
             self.ensure_self(target.value)
@@ -314,30 +323,38 @@ class Visitor(ast.NodeVisitor):
             assert (
                 diag
             ), f"Cannot assign to {target.attr} because it is not a diagnostic variable"
-            return self.translate_diagnostic_assignment(diag, self.visit(node.value))
+            return self.translate_assignment(
+                diag, self.visit(node.value), Operator.SET_DIAGNOSTIC
+            )
 
-    def visit_AnnAssign(self, node: ast.AnnAssign) -> Block:
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> Block | None:
         """Translate an annotated assignment to a local variable declaration plus assignment."""
-        translated_value = self.visit(node.value)
+        assert isinstance(node.target, ast.Name)
         self.locals[node.target.id] = infer_type_from_annotation(node.annotation, float)
-        return Block([f"{node.target.id} = {translated_value}"])
+        if node.value is not None:
+            translated_value = self.visit(node.value)
+            return Block([f"{node.target.id} = {translated_value}"])
 
     def visit_AugAssign(self, node: ast.AugAssign) -> Block:
         """Translate an augmented assignment (``+=`` / ``-=``) on a state variable flux.
 
         Only ``self.<statevar>.source``, ``.bottom_flux``, and
         ``.surface_flux`` are supported.  Delegates to
-        :meth:`translate_source_increment`.
+        :meth:`translate_assignment`.
         """
         assert self.cls
         assert isinstance(node.target, ast.Attribute)
-        assert node.target.attr in ("source", "bottom_flux", "surface_flux")
+        op = {
+            "source": Operator.ADD_SOURCE,
+            "bottom_flux": Operator.ADD_BOTTOM_FLUX,
+            "surface_flux": Operator.ADD_SURFACE_FLUX,
+        }[node.target.attr]
         owner = node.target.value
         assert isinstance(owner, ast.Attribute)
         statevar = self.cls.state_variables[owner.attr]
         assert (
             isinstance(statevar, ingredients.InteriorStateVariable)
-            or node.target.attr == "source"
+            or op == Operator.ADD_SOURCE
         )
         assert statevar is not None
         self.ensure_self(owner.value)
@@ -345,15 +362,15 @@ class Visitor(ast.NodeVisitor):
         value = self.visit(node.value)
         if isinstance(node.op, ast.Sub):
             assert isinstance(value, Expression)
-            value = Expression(f"(-{value})", value.type)
-        return self.translate_source_increment(statevar, value, node.target.attr)
+            value = self.make_expression(f"(-{value})", value.type)
+        return self.translate_assignment(statevar, value, op)
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> Expression:
         """Translate a unary operation to a parenthesised Fortran expression."""
         operand = self.visit(node.operand)
         assert isinstance(operand, Expression)
         op = self.UNARYOPS[type(node.op)]
-        return Expression(f"({op}{operand})", operand.type)
+        return self.make_expression(f"({op}{operand})", operand.type)
 
     def visit_BinOp(self, node: ast.BinOp) -> Expression:
         """Translate a binary operation to a parenthesised Fortran expression."""
@@ -362,7 +379,7 @@ class Visitor(ast.NodeVisitor):
         assert isinstance(left, Expression) and isinstance(right, Expression)
         op = self.BINOPS[type(node.op)]
         tp = left.type if left.type == right.type and node.op != ast.Div else float
-        return Expression(f"({left} {op} {right})", tp)
+        return self.make_expression(f"({left} {op} {right})", tp)
 
     def visit_Compare(self, node: ast.Compare) -> Expression:
         """Translate a comparison expression to a Fortran relational expression."""
@@ -370,9 +387,9 @@ class Visitor(ast.NodeVisitor):
         left = self.visit(node.left)
         right = self.visit(node.comparators[0])
         op = self.CMPOPS[type(node.ops[0])]
-        return Expression(f"({left} {op} {right})", bool)
+        return self.make_expression(f"({left} {op} {right})", bool)
 
-    def visit_Attribute(self, node: ast.Attribute) -> Expression:
+    def visit_Attribute(self, node: ast.Attribute) -> Expression | None:
         """Translate attribute access.
 
         * When the attribute is being *called* (flagged by ``node.called``)
@@ -395,15 +412,15 @@ class Visitor(ast.NodeVisitor):
                 obj = self.readable.get(node.attr)
                 assert obj, f"Do not know how to load {node.attr} (line {node.lineno})"
                 if isinstance(obj, ingredients.Parameter):
-                    return Expression(f"self%{node.attr}", obj.type)
+                    return self.make_expression(f"self%{node.attr}", obj.type)
                 else:
                     self.read[obj] = True
-                    return Expression(node.attr, float)
+                    return self.make_expression(node.attr, float)
 
     def visit_Name(self, node: ast.Name) -> Expression | Function:
         """Return the identifier string, validating that called names are known functions."""
         if node.id in self.scope:
-            return Expression(node.id, self.scope[node.id])
+            return self.make_expression(node.id, self.scope[node.id])
         else:
             return Function(node.id, self.functions[node.id])
 
@@ -418,7 +435,7 @@ class Visitor(ast.NodeVisitor):
         fn = self.visit(node.func)
         assert isinstance(fn, Function)
         args = [self.visit(n) for n in node.args]
-        return Expression(f"{fn}({', '.join(map(str,args))})", fn.type(*args))
+        return self.make_expression(f"{fn}({', '.join(map(str,args))})", fn.type(*args))
 
     def ensure_self(self, node: ast.AST):
         """Assert that *node* is a Name node referencing the method's self parameter."""
@@ -429,11 +446,12 @@ class Visitor(ast.NodeVisitor):
         name: str,
         classes: Iterable[tuple[Block, Block]],
         functions: Iterable[Block],
+        globals: Mapping[str, Expression],
     ) -> Block:
         raise NotImplementedError
 
     def translate_class(
-        self, name: str, cls: Type[ingredients.Model], funcs: Mapping[str, Block]
+        self, name: str, cls: type[ingredients.Model], funcs: Mapping[str, Block]
     ) -> tuple[Block, Block]:
         raise NotImplementedError
 
@@ -441,42 +459,39 @@ class Visitor(ast.NodeVisitor):
         self,
         name: str,
         body_block: Block,
-        args: Mapping[str, Type],
-        return_type: Type,
-        locals: Iterable[str],
+        args: Mapping[str, type],
+        return_type: type,
+        locals: Mapping[str, type],
     ) -> Block:
         raise NotImplementedError
 
     def translate_method(
         self,
         name: str,
+        domain: ingredients.Domain,
         body_block: Block,
-        cls: Type[ingredients.Model],
-        inputs: Iterable[
-            Union[ingredients.BaseStateVariable, ingredients.BaseDependency]
-        ],
-        locals: Iterable[str],
+        cls: type[ingredients.Model],
+        inputs: Iterable[ingredients.BaseStateVariable | ingredients.BaseDependency],
+        locals: Mapping[str, type],
     ) -> Block:
         raise NotImplementedError
 
-    def translate_constant(self, value: Any) -> str:
+    def translate_constant(self, value: Any) -> Expression:
         raise NotImplementedError
 
-    def translate_diagnostic_assignment(
-        self, var: ingredients.BaseDiagnosticVariable, value
+    def translate_assignment(
+        self,
+        var: ingredients.BaseStateVariable | ingredients.BaseDiagnosticVariable,
+        value,
+        op: Operator,
     ):
         raise NotImplementedError
 
-    def translate_source_increment(
-        self, var: ingredients.BaseStateVariable, value, type: str = "source"
-    ):
-        raise NotImplementedError
-
-    def make_expression(self, value: Any, tp: Type) -> Expression:
-        return Expression(value)
+    def make_expression(self, value: Any, tp: type) -> Expression:
+        return Expression(value, tp)
 
     @classmethod
-    def translate(cls, fn: os.PathLike, outpath: os.PathLike | None = None) -> Block:
+    def translate(cls, fn: os.PathLike, outpath: os.PathLike | None = None, **kwargs) -> Block:
         """Translate a Python FABM model file.
 
         The function imports the specified file as a Python module (so that
@@ -501,7 +516,7 @@ class Visitor(ast.NodeVisitor):
             tree = ast.parse(f.read(), type_comments=True)
 
         # Translate each AST node
-        vis = cls(module)
+        vis = cls(module, **kwargs)
         translation = vis.visit(tree)
 
         # Write final translation to file or stdout

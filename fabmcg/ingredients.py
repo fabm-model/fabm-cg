@@ -1,29 +1,19 @@
 import enum
-from typing import (
-    TypeVar,
-    overload,
-    Optional,
-    NoReturn,
-    Generic,
-    Callable,
-    Any,
-    Type,
-    Mapping,
-    Union,
-    Iterable,
-    NamedTuple,
-)
+from abc import ABC, abstractmethod
+from typing import TypeVar, overload, Optional, NoReturn, Generic, Any, NamedTuple
+from collections.abc import Iterable, Mapping, Callable
+
+import numpy as np
 
 T = TypeVar("T")
 VT = TypeVar("VT")
 
-import numpy as np
-
 
 class Domain(enum.Enum):
-    INTERIOR = "interior"
-    BOTTOM = "bottom"
-    SURFACE = "surface"
+    INTERIOR = enum.auto()
+    BOTTOM = enum.auto()
+    SURFACE = enum.auto()
+    GLOBAL = enum.auto()
 
 
 class StandardVariable(NamedTuple):
@@ -50,7 +40,10 @@ class StandardVariablesTuple:
 STANDARD_VARIABLES = StandardVariablesTuple()
 
 
-class Base(Generic[T, VT]):
+class Base(Generic[T, VT], ABC):
+    domain: Domain
+
+    @abstractmethod
     def __init__(
         self,
         long_name: str,
@@ -64,21 +57,21 @@ class Base(Generic[T, VT]):
         self.cast = cast
         self.default = default
 
-    def __set_name__(self, owner: Type["Model"], name: str) -> None:
+    def __set_name__(self, owner: type["Model"], name: str) -> None:
         self.name = name
         self._name = "_" + name
         # Ensure the subclass has its own private list of variables
         if "_vars" not in owner.__dict__:
-            owner._vars = []
+            owner._vars = list(owner._vars)
         owner._vars.append(self)
 
     @overload
-    def __get__(self, instance: None, owner: Type["Model"]) -> "Base[T, VT]": ...
+    def __get__(self, instance: None, owner: type["Model"]) -> "Base[T, VT]": ...
     @overload
-    def __get__(self, instance: "Model", owner: Type["Model"]) -> T: ...
+    def __get__(self, instance: "Model", owner: type["Model"]) -> T: ...
     def __get__(
-        self, instance: Union["Model", None], owner: Type["Model"]
-    ) -> Union[T, "Base[T, VT]"]:
+        self, instance: "Model | None", owner: type["Model"]
+    ) -> "T | Base[T, VT]":
         if instance is None:
             return self
         return getattr(instance, self._name)
@@ -90,9 +83,12 @@ class Base(Generic[T, VT]):
         return self.cast(value)
 
 
-class Parameter(Base[T, T]):
+class Parameter(Base[T, T], ABC):
+    domain = Domain.GLOBAL
+
+    @abstractmethod
     def __init__(
-        self, long_name: str, units: str, type: Type[T], default: Optional[T] = None
+        self, long_name: str, units: str, type: type[T], default: Optional[T] = None
     ):
         self.type = type
         super().__init__(long_name, units, default=default, cast=type)
@@ -103,7 +99,69 @@ class BoolParameter(Parameter[bool]):
         super().__init__(long_name, "", default=default, type=bool)
 
 
-class FloatParameter(Parameter[float]):
+class StringParameter(Parameter[str]):
+    def __init__(self, long_name: str, default: Optional[str] = None):
+        super().__init__(long_name, "", default=default, type=str)
+
+
+class BoundedParameter(Parameter[T], ABC):
+    @abstractmethod
+    def __init__(
+        self,
+        long_name: str,
+        units: str,
+        type: type[T],
+        *,
+        default: Optional[T] = None,
+        minimum: Optional[T] = None,
+        maximum: Optional[T] = None,
+    ):
+        if default is not None:
+            if minimum is not None and default < minimum:
+                raise ValueError(
+                    f"Default value {default} is below the minimum of {minimum}"
+                )
+            if maximum is not None and default > maximum:
+                raise ValueError(
+                    f"Default value {default} is above the maximum of {maximum}"
+                )
+            if not np.isfinite(default):
+                raise ValueError(f"Default value {default} is not finite")
+        self.minimum = minimum
+        self.maximum = maximum
+        super().__init__(long_name, units, default=default, type=type)
+
+    def transform(self, value: T) -> T:
+        if self.minimum is not None and value < self.minimum:
+            raise ValueError(f"Value {value} is below the minimum of {self.minimum}")
+        if self.maximum is not None and value > self.maximum:
+            raise ValueError(f"Value {value} is above the maximum of {self.maximum}")
+        if not np.isfinite(value):
+            raise ValueError(f"Value {value} is not finite")
+        return super().transform(value)
+
+
+class IntParameter(BoundedParameter[int]):
+    def __init__(
+        self,
+        long_name: str,
+        units: str = "",
+        *,
+        default: Optional[int] = None,
+        minimum: Optional[int] = None,
+        maximum: Optional[int] = None,
+    ):
+        super().__init__(
+            long_name,
+            units,
+            type=int,
+            default=default,
+            minimum=minimum,
+            maximum=maximum,
+        )
+
+
+class FloatParameter(BoundedParameter[float]):
     def __init__(
         self,
         long_name: str,
@@ -115,35 +173,38 @@ class FloatParameter(Parameter[float]):
         maximum: Optional[float] = None,
     ):
         self.scale_factor = scale_factor
-        self.minimum = minimum
-        self.maximum = maximum
-        super().__init__(long_name, units, default=default, type=float)
+        if default is not None and not np.isfinite(default):
+            raise ValueError(f"Default value {default} is not finite")
+        super().__init__(
+            long_name,
+            units,
+            type=float,
+            default=default,
+            minimum=minimum,
+            maximum=maximum,
+        )
 
     def transform(self, value: float) -> float:
+        if not np.isfinite(value):
+            raise ValueError(f"Value {value} is not finite")
         return super().transform(value) * self.scale_factor
 
 
 class BaseDependency(Base[float, float]):
-    id_type: str
-    get_macro: str
-
     def __init__(self, long_name: str, units: str) -> None:
         super().__init__(long_name, units, cast=float)
 
 
 class InteriorDependency(BaseDependency):
-    id_type = "type_dependency_id"
-    get_macro = "_GET_"
+    domain = Domain.INTERIOR
 
 
 class BottomDependency(BaseDependency):
-    id_type = "type_bottom_dependency_id"
-    get_macro = "_GET_BOTTOM_"
+    domain = Domain.BOTTOM
 
 
 class SurfaceDependency(BaseDependency):
-    id_type = "type_surface_dependency_id"
-    get_macro = "_GET_SURFACE_"
+    domain = Domain.SURFACE
 
 
 class StandardDependency(BaseDependency):
@@ -152,16 +213,7 @@ class StandardDependency(BaseDependency):
         self.standard_variable = standard_variable
         if standard_variable.domain is None:
             raise ValueError("Standard variable must have a domain")
-        self.id_type = {
-            Domain.SURFACE: "type_surface_dependency_id",
-            Domain.BOTTOM: "type_bottom_dependency_id",
-            Domain.INTERIOR: "type_dependency_id",
-        }[standard_variable.domain]
-        self.get_macro = {
-            Domain.SURFACE: "_GET_SURFACE_",
-            Domain.BOTTOM: "_GET_BOTTOM_",
-            Domain.INTERIOR: "_GET_",
-        }[standard_variable.domain]
+        self.domain = standard_variable.domain
 
 
 class SourceValue:
@@ -178,16 +230,16 @@ class SourceValue:
 
 
 class Source:
-    def __set_name__(self, owner: Type["State"], name: str) -> None:
+    def __set_name__(self, owner: type["State"], name: str) -> None:
         self._name = "_" + name
 
     @overload
-    def __get__(self, instance: None, owner: Type["State"]) -> "Source": ...
+    def __get__(self, instance: None, owner: type["State"]) -> "Source": ...
     @overload
-    def __get__(self, instance: "State", owner: Type["State"]) -> SourceValue: ...
+    def __get__(self, instance: "State", owner: type["State"]) -> SourceValue: ...
     def __get__(
-        self, instance: Optional["State"], owner: Type["State"]
-    ) -> Union["Source", SourceValue]:
+        self, instance: Optional["State"], owner: type["State"]
+    ) -> "Source | SourceValue":
         if instance is None:
             return self
         if not hasattr(instance, self._name):
@@ -226,51 +278,39 @@ class InteriorStateVariable(BaseStateVariable[InteriorState]):
             long_name, units, cast=InteriorState, initial_value=initial_value
         )
 
-    id_type = "type_state_variable_id"
-    get_macro = "_GET_"
-    add_source_macros = {
-        "source": "_ADD_SOURCE_",
-        "bottom_flux": "_ADD_BOTTOM_FLUX_",
-        "surface_flux": "_ADD_SURFACE_FLUX_",
-    }
+    domain = Domain.INTERIOR
 
 
 class BottomStateVariable(BaseStateVariable[State]):
-    id_type = "type_bottom_state_variable_id"
-    get_macro = "_GET_BOTTOM_"
-    add_source_macros = {"source": "_ADD_BOTTOM_SOURCE_"}
+    domain = Domain.BOTTOM
 
 
 class SurfaceStateVariable(BaseStateVariable[State]):
-    id_type = "type_surface_state_variable_id"
-    get_macro = "_GET_SURFACE_"
-    add_source_macros = {"source": "_ADD_SURFACE_SOURCE_"}
+    domain = Domain.SURFACE
 
 
 class BaseDiagnosticVariable(Base[float, float]):
-    id_type: str
-    set_macro: str
+    domain: Domain
 
     def __init__(self, long_name: str, units: str) -> None:
         super().__init__(long_name, units, cast=float)
 
     @overload
     def __get__(
-        self, instance: None, owner: Type["Model"]
+        self, instance: None, owner: type["Model"]
     ) -> "BaseDiagnosticVariable": ...
     @overload
-    def __get__(self, instance: "Model", owner: Type["Model"]) -> NoReturn: ...
+    def __get__(self, instance: "Model", owner: type["Model"]) -> NoReturn: ...
     def __get__(
-        self, instance: Optional["Model"], owner: Type["Model"]
-    ) -> Union["BaseDiagnosticVariable", NoReturn]:
+        self, instance: Optional["Model"], owner: type["Model"]
+    ) -> "BaseDiagnosticVariable | NoReturn":
         if instance is None:
             return self
         raise Exception("Diagnostics cannot be read, only written")
 
 
 class InteriorDiagnosticVariable(BaseDiagnosticVariable):
-    id_type = "type_diagnostic_variable_id"
-    set_macro = "_SET_DIAGNOSTIC_"
+    domain = Domain.INTERIOR
 
 
 # Aliases for interior variables
@@ -280,21 +320,21 @@ DiagnosticVariable = InteriorDiagnosticVariable
 
 
 class Collection(Generic[T]):
-    def __init__(self, type: Type[T]) -> None:
+    def __init__(self, type: type[T]) -> None:
         self.type = type
 
-    def __set_name__(self, owner: Type["Model"], name: str) -> None:
+    def __set_name__(self, owner: type["Model"], name: str) -> None:
         self._name = "_" + name
 
     def __get__(
-        self, instance: Optional["Model"], owner: Type["Model"]
+        self, instance: Optional["Model"], owner: type["Model"]
     ) -> dict[str, T]:
-        result = getattr(owner, self._name, None)
+        result = owner.__dict__.get(self._name)
         if result is None:
             result = {}
-            for name, value in vars(owner).items():
-                if isinstance(value, self.type):
-                    result[name] = value
+            for obj in owner._vars:
+                if isinstance(obj, self.type):
+                    result[obj.name] = obj
             setattr(owner, self._name, result)
         return result
 
