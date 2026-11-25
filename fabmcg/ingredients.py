@@ -17,7 +17,7 @@ class Domain(enum.Enum):
 
 
 class StandardVariable(NamedTuple):
-    long_name: str
+    name: str
     units: str
     domain: Domain = Domain.INTERIOR
 
@@ -209,7 +209,7 @@ class SurfaceDependency(BaseDependency):
 
 class StandardDependency(BaseDependency):
     def __init__(self, standard_variable: "StandardVariable"):
-        super().__init__(standard_variable.long_name, standard_variable.units)
+        super().__init__(standard_variable.name, standard_variable.units)
         self.standard_variable = standard_variable
         if standard_variable.domain is None:
             raise ValueError("Standard variable must have a domain")
