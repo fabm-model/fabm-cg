@@ -323,7 +323,7 @@ class Visitor(ast.NodeVisitor):
             assert (
                 diag
             ), f"Cannot assign to {target.attr} because it is not a diagnostic variable"
-            return self.translate_assignment(
+            return self.translate_variable_assignment(
                 diag, self.visit(node.value), Operator.SET_DIAGNOSTIC
             )
 
@@ -340,7 +340,7 @@ class Visitor(ast.NodeVisitor):
 
         Only ``self.<statevar>.source``, ``.bottom_flux``, and
         ``.surface_flux`` are supported.  Delegates to
-        :meth:`translate_assignment`.
+        :meth:`translate_variable_assignment`.
         """
         assert self.cls
         assert isinstance(node.target, ast.Attribute)
@@ -363,7 +363,7 @@ class Visitor(ast.NodeVisitor):
         if isinstance(node.op, ast.Sub):
             assert isinstance(value, Expression)
             value = self.make_expression(f"(-{value})", value.type)
-        return self.translate_assignment(statevar, value, op)
+        return self.translate_variable_assignment(statevar, value, op)
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> Expression:
         """Translate a unary operation to a parenthesised Fortran expression."""
@@ -415,7 +415,9 @@ class Visitor(ast.NodeVisitor):
                     return self.make_expression(f"self%{node.attr}", obj.type)
                 else:
                     self.read[obj] = True
-                    return self.make_expression(node.attr, float)
+                    return self.make_expression(
+                        self.translate_variable_read(obj), float
+                    )
 
     def visit_Name(self, node: ast.Name) -> Expression | Function:
         """Return the identifier string, validating that called names are known functions."""
@@ -479,7 +481,12 @@ class Visitor(ast.NodeVisitor):
     def translate_constant(self, value: Any) -> Expression:
         raise NotImplementedError
 
-    def translate_assignment(
+    def translate_variable_read(
+        self, var: ingredients.BaseStateVariable | ingredients.BaseDependency
+    ) -> str:
+        return var.name
+
+    def translate_variable_assignment(
         self,
         var: ingredients.BaseStateVariable | ingredients.BaseDiagnosticVariable,
         value,
@@ -491,7 +498,9 @@ class Visitor(ast.NodeVisitor):
         return Expression(value, tp)
 
     @classmethod
-    def translate(cls, fn: os.PathLike, outpath: os.PathLike | None = None, **kwargs) -> Block:
+    def translate(
+        cls, fn: os.PathLike, outpath: os.PathLike | None = None, **kwargs
+    ) -> Block:
         """Translate a Python FABM model file.
 
         The function imports the specified file as a Python module (so that
