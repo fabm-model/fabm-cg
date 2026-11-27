@@ -696,13 +696,21 @@ class GlobalTranslator(Translator):
         return Block(
             [
                 f"subroutine {fname}(self, catalog _POSTARG_LOCATION_RANGE_, time)",
-                f"class (type_{cls.__name__}), intent(in) :: self",
-                arg_block,
-                f"call {fname}_(self, catalog _POSTARG_LOCATION_RANGE_, time)",
+                Block(
+                    [
+                        f"class (type_{cls.__name__}), intent(in) :: self",
+                        *arg_block,
+                        f"call {fname}_(self, catalog _POSTARG_LOCATION_RANGE_, time)",
+                    ]
+                ),
                 f"end subroutine {fname}",
                 f"subroutine {fname}_(self, catalog _POSTARG_LOCATION_RANGE_, time)",
-                f"type (type_{cls.__name__}), intent(in) :: self",
-                arg_block,
+                Block(
+                    [
+                        f"type (type_{cls.__name__}), intent(in) :: self",
+                        *arg_block,
+                    ]
+                ),
                 decl_block,
                 exe_block,
                 f"end subroutine {fname}_",
